@@ -1,20 +1,24 @@
-"""tier scoring and filing.
+"""Tier scoring, filing and serialisation.
 
-Every accepted probe is filed under each target tier, so a request can walk
-the short list for its tier instead of the whole probe table.  The score is a
-plain estimate of how well the probe survives the target.
+Each accepted probe is filed only under the tiers whose minimum frame size it
+reaches; the posting lists are ordered best-first, so a request walks one short
+list and stops as soon as the entries fall below its score floor instead of
+scanning the whole probe table.
 
-Serialisation writes the whole structure out as JSON with one space of
-indentation: easy to inspect by hand, which matters while the tier table is
-still moving.
+The score is the documented estimate of how well a probe survives a tier::
 
-One unit is charged per probe and tier placement.
+    score = clamp(600 + 400 * min(kbps, tier_kbps) // tier_kbps
+                       - ms // 40000, 0, 1000)
+
+It is always an integer; the bitrate term saturates at the tier's own bitrate
+and long durations pay a penalty.
+
+Serialisation is a compact, fully deterministic binary layout (no wall clock,
+no whitespace).  Postings are rebuilt from the frame sizes on reload, so the
+payload only carries the probe records plus a short header.
 """
 
 from __future__ import annotations
-
-import json
-import time
 
 from . import Meter
 
@@ -30,17 +34,24 @@ TIER_BY_NAME = {tier["name"]: tier for tier in TIERS}
 
 SCORE_MAX = 1000
 
-_MAGIC = "QCP1"
+_MAGIC = b"QCP1"
+_VERSION = 1
 
 
 def score_of(record, lvl):
-    """Estimated score for one probe at one tier."""
-    return round(600 + (400 * record["kbps"]) // lvl["kbps"], 3)
+    """Integer score for one probe at one tier."""
+    value = 600 + (400 * min(record["kbps"], lvl["kbps"])) // lvl["kbps"]
+    value -= record["ms"] // 40000
+    if value < 0:
+        return 0
+    if value > SCORE_MAX:
+        return SCORE_MAX
+    return value
 
 
 def feeds(record, lvl):
-    """True when the probe can be handled at this tier."""
-    return True
+    """True when the probe's frame size reaches the tier minimum."""
+    return record["w"] >= lvl["w"] and record["h"] >= lvl["h"]
 
 
 def _structure(records, postings):
@@ -52,32 +63,119 @@ def _structure(records, postings):
     }
 
 
-def build(records, meter=None):
-    """File every probe under every tier; one unit per placement."""
+def _build_postings(records, meter=None):
+    """File each record under every tier it reaches, best first per tier."""
     meter = meter if meter is not None else Meter()
     postings = {tier["name"]: [] for tier in TIERS}
     for record in records:
+        meter.charge(1)
         for lvl in TIERS:
-            meter.charge(1)
-            postings[lvl["name"]].append(record["id"])
+            if feeds(record, lvl):
+                postings[lvl["name"]].append(
+                    (record["id"], score_of(record, lvl))
+                )
+    for lvl in TIERS:
+        entries = postings[lvl["name"]]
+        entries.sort(
+            key=lambda entry: (
+                -entry[1],
+                records[entry[0]]["probe"],
+            )
+        )
+    return postings
+
+
+def build(records, meter=None):
+    """File every probe under the tiers it reaches; one unit per probe."""
+    meter = meter if meter is not None else Meter()
+    postings = _build_postings(records, meter=meter)
     return _structure(records, postings)
 
 
+# --------------------------------------------------------------------------- #
+# compact deterministic binary layout
+# --------------------------------------------------------------------------- #
+def _u32(value):
+    return value.to_bytes(4, "big")
+
+
+def _take_u32(data, offset):
+    return int.from_bytes(data[offset:offset + 4], "big"), offset + 4
+
+
+def _pack_uint(value):
+    """Big-endian minimal-width unsigned integer, one length byte first."""
+    if value < 0:
+        raise ValueError("unsigned value expected")
+    if value == 0:
+        body = b"\x00"
+    else:
+        body = value.to_bytes((value.bit_length() + 7) // 8, "big")
+    return bytes([len(body)]) + body
+
+
+def _unpack_uint(data, offset):
+    width = data[offset]
+    offset += 1
+    value = int.from_bytes(data[offset:offset + width], "big")
+    return value, offset + width
+
+
 def serialize(index):
-    """Write the index out as bytes."""
-    payload = {
-        "magic": _MAGIC,
-        "written_at": round(time.time(), 6),
-        "records": index["records"],
-        "postings": index["postings"],
-    }
-    return json.dumps(payload, indent=1).encode("utf-8")
+    """Write the index out as deterministic bytes."""
+    records = index["records"]
+    kind_codes = {name: position for position, name in enumerate(
+        ("clean", "banding", "blocky", "blur")
+    )}
+    out = [_MAGIC, bytes([_VERSION]), _u32(len(records))]
+    for record in records:
+        probe = record["probe"].encode("utf-8")
+        out.append(_pack_uint(len(probe)))
+        out.append(probe)
+        # layout (28 bits, one u32): kind (2 bits) | w (13 bits) | h (13 bits)
+        packed = (
+            (kind_codes[record["defect"]] << 26)
+            | (record["w"] << 13)
+            | record["h"]
+        )
+        out.append(_u32(packed))
+        out.append(_pack_uint(record["kbps"]))
+        out.append(_pack_uint(record["ms"]))
+    return b"".join(out)
 
 
 def deserialize(data):
     """Rebuild an index from :func:`serialize` output."""
-    payload = json.loads(data.decode("utf-8"))
-    if payload.get("magic") != _MAGIC:
+    if data[:4] != _MAGIC:
         raise ValueError("unknown index payload")
-    postings = {name: list(ids) for name, ids in payload["postings"].items()}
-    return _structure(payload["records"], postings)
+    if data[4] != _VERSION:
+        raise ValueError("unsupported index version")
+    offset = 5
+    count, offset = _take_u32(data, offset)
+    kind_names = ("clean", "banding", "blocky", "blur")
+    records = []
+    for _ in range(count):
+        name_len, offset = _unpack_uint(data, offset)
+        probe = data[offset:offset + name_len].decode("utf-8")
+        offset += name_len
+        packed, offset = _take_u32(data, offset)
+        defect = kind_names[packed >> 26]
+        w = (packed >> 13) & 0x1FFF
+        h = packed & 0x1FFF
+        kbps, offset = _unpack_uint(data, offset)
+        ms, offset = _unpack_uint(data, offset)
+        records.append(
+            {
+                "id": len(records),
+                "probe": probe,
+                "defect": defect,
+                "w": w,
+                "h": h,
+                "kbps": kbps,
+                "ms": ms,
+            }
+        )
+    if offset != len(data):
+        raise ValueError("trailing bytes in index payload")
+    postings = _build_postings(records)
+    return _structure(records, postings)
